@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>منبه النوم الذكي</title>
+  <style>
+    :root {
+      --bg: #07090f;
+      --card: #111623;
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --danger: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; min-height: 100vh; }
+    .container { max-width: 480px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card { background: var(--card); border: 1px solid #1e293b; border-radius: 16px; padding: 16px; }
+    h1 { font-size: 1.25rem; margin: 0 0 6px; text-align: center; }
+    .clock { font-size: 2.5rem; font-weight: 700; text-align: center; letter-spacing: 2px; margin: 8px 0; }
+    label { display: block; font-size: 0.9rem; color: var(--muted); margin-bottom: 6px; }
+    input, select, button {
+      width: 100%; padding: 12px; border-radius: 12px; border: 1px solid #334155;
+      background: #0b101b; color: var(--text); font-size: 1rem;
+    }
+    button { background: var(--accent); border: none; font-weight: 600; cursor: pointer; margin-top: 8px; }
+    button.danger { background: var(--danger); }
+    button.secondary { background: #1e293b; }
+    .status { font-size: 0.88rem; color: var(--muted); text-align: center; margin-top: 8px; }
+    #oledOverlay {
+      display: none; position: fixed; inset: 0; background: #000; z-index: 9999;
+      flex-direction: column; align-items: center; justify-content: center; color: #334155;
+    }
+    #alarmOverlay {
+      display: none; position: fixed; inset: 0; background: #1f0909; z-index: 10000;
+      flex-direction: column; align-items: center; justify-content: center; padding: 24px; gap: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>منبه النوم الذكي</h1>
+      <div class="clock" id="clock">00:00:00</div>
+      <div class="status" id="statusText">جاهز للمراقبة</div>
+    </div>
+
+    <div class="card">
+      <label for="alarmTime">وقت المنبه</label>
+      <input type="time" id="alarmTime" value="07:00" />
+      <label for="windowMin" style="margin-top:10px;">نافذة الاستيقاظ في النوم الخفيف (دقائق)</label>
+      <select id="windowMin">
+        <option value="15">15 دقيقة</option>
+        <option value="20" selected>20 دقيقة</option>
+        <option value="30">30 دقيقة</option>
+      </select>
+      <label for="escalation" style="margin-top:10px;">تدرج قوة التنبيه</label>
+      <select id="escalation">
+        <option value="gradual">متدرج عادي</option>
+        <option value="fast">تدرج قوي وسريع</option>
+        <option value="max">قوة قصوى وتكثيف متصاعد</option>
+      </select>
+      <button id="toggleMonitorBtn">ابدأ مراقبة النوم</button>
+      <button id="oledBtn" class="secondary">وضع الشاشة السوداء (OLED)</button>
+      <button id="testAlarmBtn" class="secondary">معاينة صوت المنبه</button>
+    </div>
+
+    <div class="card">
+      <label>التسجيلات الصوتية (الشخير / الكلام)</label>
+      <div id="recordingsList" class="status">لا توجد تسجيلات بعد</div>
+    </div>
+  </div>
+
+  <div id="oledOverlay">
+    <div id="oledClock" style="font-size:2rem;">00:00</div>
+    <p style="font-size:0.8rem;">المس الشاشة للخروج</p>
+  </div>
+
+  <div id="alarmOverlay">
+    <h1 style="font-size:1.8rem;">حان وقت الاستيقاظ!</h1>
+    <div class="status" id="stageText">المرحلة 1</div>
+    <button id="stopAlarmBtn" class="danger">إيقاف المنبه</button>
+  </div>
+
+  <script>
+    let monitoring = false;
+    let audioCtx = null;
+    let alarmInterval = null;
+    let micStream = null;
+
+    function updateClock() {
+      const now = new Date();
+      document.getElementById('clock').textContent = now.toLocaleTimeString('en-GB');
+      document.getElementById('oledClock').textContent = now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+      if (monitoring) {
+        const [h, m] = document.getElementById('alarmTime').value.split(':').map(Number);
+        if (now.getHours() === h && now.getMinutes() === m && now.getSeconds() === 0) {
+          startAlarm();
+        }
+      }
+    }
+    setInterval(updateClock, 1000);
+    updateClock();
+
+    function getAudioCtx() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      return audioCtx;
+    }
+
+    function beep(freq, vol, dur) {
+      const ctx = getAudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(Math.max(0.01, vol), ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + dur);
+    }
+
+    function startAlarm() {
+      stopAlarm();
+      document.getElementById('alarmOverlay').style.display = 'flex';
+      let stage = 0;
+      alarmInterval = setInterval(() => {
+        stage++;
+        const vol = Math.min(1.0, 0.25 + stage * 0.15);
+        document.getElementById('stageText').textContent = 'المرحلة ' + Math.min(stage, 5) + ' - القوة ' + Math.round(vol * 100) + '%';
+        beep(880 + (stage % 3) * 220, vol, 0.45);
+      }, 650);
+    }
+
+    function stopAlarm() {
+      if (alarmInterval) { clearInterval(alarmInterval); alarmInterval = null; }
+      document.getElementById('alarmOverlay').style.display = 'none';
+    }
+
+    document.getElementById('testAlarmBtn').addEventListener('click', startAlarm);
+    document.getElementById('stopAlarmBtn').addEventListener('click', stopAlarm);
+    document.getElementById('oledBtn').addEventListener('click', () => {
+      document.getElementById('oledOverlay').style.display = 'flex';
+    });
+    document.getElementById('oledOverlay').addEventListener('click', () => {
+      document.getElementById('oledOverlay').style.display = 'none';
+    });
+
+    document.getElementById('toggleMonitorBtn').addEventListener('click', async () => {
+      monitoring = !monitoring;
+      const btn = document.getElementById('toggleMonitorBtn');
+      const status = document.getElementById('statusText');
+      if (monitoring) {
+        try {
+          if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          }
+          if (navigator.wakeLock) {
+            try { await navigator.wakeLock.request('screen'); } catch (e) {}
+          }
+          btn.textContent = 'إيقاف المراقبة';
+          btn.classList.add('danger');
+          status.textContent = 'المراقبة شغالة (الميكروفون مفعل)';
+        } catch (err) {
+          status.textContent = 'المراقبة شغالة بدون صلاحية ميكروفون';
+        }
+      } else {
+        if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+        btn.textContent = 'ابدأ مراقبة النوم';
+        btn.classList.remove('danger');
+        status.textContent = 'تم إيقاف المراقبة';
+      }
+    });
+  </script>
+</body>
+</html>
