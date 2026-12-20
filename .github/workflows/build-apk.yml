@@ -1,0 +1,150 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Capacitor & create Android project
+        run: |
+          npm install
+          npx cap add android
+          npx cap sync android
+
+      - name: Patch AndroidManifest.xml safely
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          content = manifest_path.read_text(encoding="utf-8")
+
+          perms = [
+              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+              '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />',
+              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+          ]
+          for p in perms:
+              if p not in content:
+                  content = content.replace("<application", p + "\n\n    <application", 1)
+
+          service_decl = '''
+        <service
+            android:name="com.amin.smartsleepalarm.SleepMonitorService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+          '''
+          if "SleepMonitorService" not in content:
+              content = content.replace("</application>", service_decl + "\n    </application>", 1)
+
+          manifest_path.write_text(content, encoding="utf-8")
+          EOF
+
+      - name: Add SleepMonitorService.java & start from MainActivity
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          pkg_dir = Path("android/app/src/main/java/com/amin/smartsleepalarm")
+          pkg_dir.mkdir(parents=True, exist_ok=True)
+
+          service_java = '''package com.amin.smartsleepalarm;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.os.Build;
+import android.os.IBinder;
+import androidx.core.app.NotificationCompat;
+
+public class SleepMonitorService extends Service {
+    public static final String CHANNEL_ID = "sleep_monitor_channel";
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        createNotificationChannel();
+        Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle("منبه النوم الذكي")
+                .setContentText("مراقبة النوم والمنبه نشطان في الخلفية")
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setOngoing(true)
+                .build();
+        startForeground(101, notification);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        return START_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID,
+                    "مراقبة النوم الذكية",
+                    NotificationManager.IMPORTANCE_LOW
+            );
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) {
+                manager.createNotificationChannel(channel);
+            }
+        }
+    }
+}
+'''
+          (pkg_dir / "SleepMonitorService.java").write_text(service_java, encoding="utf-8")
+
+          main_java = pkg_dir / "MainActivity.java"
+          if main_java.exists():
+              code = main_java.read_text(encoding="utf-8")
+              if "SleepMonitorService" not in code:
+                  import_add = "import android.content.Intent;\nimport android.os.Bundle;\nimport androidx.core.content.ContextCompat;\n"
+                  code = code.replace("import com.getcapacitor.BridgeActivity;", "import com.getcapacitor.BridgeActivity;\n" + import_add, 1)
+                  hook = "\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        super.onCreate(savedInstanceState);\n        try {\n            Intent svc = new Intent(this, SleepMonitorService.class);\n            ContextCompat.startForegroundService(this, svc);\n        } catch (Exception ignored) {}\n    }\n"
+                  idx = code.rfind("}")
+                  if idx != -1:
+                      code = code[:idx] + hook + "}\n"
+                  main_java.write_text(code, encoding="utf-8")
+          EOF
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-sleep-alarm-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+7د
