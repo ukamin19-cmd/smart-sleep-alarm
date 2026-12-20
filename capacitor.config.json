@@ -1,0 +1,8 @@
+{
+  "appId": "com.amin.smartsleepalarm",
+  "appName": "منبه النوم الذكي",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": true
+  }
+}
